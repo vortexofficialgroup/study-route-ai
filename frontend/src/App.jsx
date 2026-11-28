@@ -1,7 +1,20 @@
 import { useEffect, useState } from "react";
 import Coach from "./Coach";
+import Insights from "./Insights";
+import { apiFetch, postJSON } from "./api";
 
-const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const ACCEPT = /\.(pdf|pptx|docx|txt|md)$/i;
+const MAX_MB = 4;
+const STORE = "studyroute:v2";
+
+// Saved session, so a refresh does not throw away the plan and ticks
+const saved = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(STORE)) || {};
+  } catch {
+    return {};
+  }
+})();
 
 // Each course gets its own highlighter colour (yellow is kept for "check this")
 const COURSE_COLORS = ["#ffa6c9", "#86e3bc", "#8cc8ff", "#cdb8ff", "#ffc785", "#d4ea7a"];
@@ -84,32 +97,88 @@ function Working({ label, long }) {
   );
 }
 
+function ServerBadge({ server }) {
+  if (!server) return null;
+  const [dot, text, tip] = !server.ok
+    ? ["bg-pen", "Server offline", "The backend could not be reached."]
+    : server.ai
+    ? ["bg-mint", "AI reader on", `Deadlines are read by ${server.provider || "the AI"}.`]
+    : ["bg-hl-yellow", "Built-in reader", "No AI key on the server. Deadlines are found with rules."];
+  return (
+    <span
+      title={tip}
+      className="inline-flex items-center gap-1.5 rounded-full border border-rule bg-white px-2.5 py-1 text-xs font-medium"
+    >
+      <span className={`h-2 w-2 rounded-full ${dot}`} />
+      {text}
+    </span>
+  );
+}
+
 export default function App() {
-  const [step, setStep] = useState("upload");
+  const [step, setStep] = useState(saved.step || "upload");
   const [files, setFiles] = useState([]);
   const [drag, setDrag] = useState(false);
-  const [startDate, setStartDate] = useState("2026-10-26");
-  const [hours, setHours] = useState(2);
-  const [items, setItems] = useState([]);
-  const [errors, setErrors] = useState([]);
-  const [plan, setPlan] = useState(null);
-  const [planStart, setPlanStart] = useState("2026-10-26");
-  const [done, setDone] = useState({});
+  const [startDate, setStartDate] = useState(saved.startDate || "2026-10-26");
+  const [hours, setHours] = useState(saved.hours ?? 2);
+  const [items, setItems] = useState(saved.items || []);
+  const [errors, setErrors] = useState(saved.errors || []);
+  const [notes, setNotes] = useState(saved.notes || []);
+  const [plan, setPlan] = useState(saved.plan || null);
+  const [planStart, setPlanStart] = useState(saved.planStart || "2026-10-26");
+  const [done, setDone] = useState(saved.done || {});
   const [replanFrom, setReplanFrom] = useState(todayISO());
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
+  const [pasting, setPasting] = useState(false);
+  const [pasted, setPasted] = useState("");
+  const [pastedName, setPastedName] = useState("");
+  const [server, setServer] = useState(null); // what the backend can do (AI, voice)
 
-  const addFiles = (list) =>
-    setFiles((prev) => {
-      const next = [...prev];
-      [...list]
-        .filter((f) => /\.(pdf|pptx)$/i.test(f.name))
-        .forEach((f) => {
-          if (!next.some((p) => p.name === f.name)) next.push(f);
-        });
-      return next;
+  useEffect(() => {
+    apiFetch("/health")
+      .then((r) => r.json())
+      .then(setServer)
+      .catch(() => setServer({ ok: false }));
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORE,
+        JSON.stringify({ step, startDate, hours, items, errors, notes, plan, planStart, done })
+      );
+    } catch {}
+  }, [step, startDate, hours, items, errors, notes, plan, planStart, done]);
+
+  function startOver() {
+    if (!window.confirm("Clear your items, plan and progress, and start again?")) return;
+    setItems([]);
+    setPlan(null);
+    setDone({});
+    setErrors([]);
+    setNotes([]);
+    setFiles([]);
+    setNotice("");
+    setMessage("");
+    setStep("upload");
+  }
+
+  const addFiles = (list) => {
+    const rejected = [];
+    const incoming = [...list].filter((f) => {
+      if (!ACCEPT.test(f.name)) return rejected.push(`${f.name} (unsupported type)`) && false;
+      if (f.size > MAX_MB * 1024 * 1024) return rejected.push(`${f.name} (over ${MAX_MB} MB)`) && false;
+      return true;
     });
+    setFiles((prev) => [...prev, ...incoming.filter((f) => !prev.some((p) => p.name === f.name))]);
+    setMessage(
+      rejected.length
+        ? `Skipped ${rejected.join(", ")}. Use PDF, PowerPoint, Word or text files under ${MAX_MB} MB, or paste the text.`
+        : ""
+    );
+  };
 
   async function loadSamples() {
     setMessage("");
@@ -117,6 +186,7 @@ export default function App() {
       const names = [
         "CS201_Data_Structures.pdf",
         "MKT101_Introduction_to_Marketing.pdf",
+        "STA110_Business_Statistics.pdf",
       ];
       const loaded = await Promise.all(
         names.map(async (n) => {
@@ -132,21 +202,33 @@ export default function App() {
   }
 
   async function extract() {
-    if (!files.length) return setMessage("Add at least one PDF or slide deck first.");
+    const text = pasting ? pasted.trim() : "";
+    if (!files.length && !text)
+      return setMessage("Add at least one file, or paste your syllabus text, first.");
+    if (pasting && text && text.length < 30)
+      return setMessage("The pasted text is very short. Paste the whole assessment section.");
     setLoading(true);
     setMessage("");
     try {
       const form = new FormData();
       files.forEach((f) => form.append("files", f));
       form.append("start_date", startDate);
-      const res = await fetch(`${API}/extract`, { method: "POST", body: form });
-      if (!res.ok) throw new Error(`Server error ${res.status}`);
+      if (text) {
+        form.append("text", text);
+        form.append("text_name", pastedName.trim() || "Pasted syllabus");
+      }
+      const res = await apiFetch("/extract", { method: "POST", body: form });
       const data = await res.json();
-      setItems(data.items);
-      setErrors(data.errors);
+      // Keep rows from earlier courses; replace rows from a course that was read again
+      const fresh = new Set(data.items.map((i) => i.course));
+      setItems((prev) => [...prev.filter((i) => !fresh.has(i.course)), ...data.items]);
+      setErrors(data.errors || []);
+      setNotes(data.notes || []);
+      setFiles([]);
+      setPasted("");
       setStep("review");
     } catch (e) {
-      setMessage(`Could not read your files: ${e.message}. Check that the backend is running, then try again.`);
+      setMessage(`Could not read your files: ${e.message}`);
     }
     setLoading(false);
   }
@@ -164,16 +246,10 @@ export default function App() {
   const renameCourse = (from, to) =>
     setItems((prev) => prev.map((it) => (it.course === from ? { ...it, course: to } : it)));
 
-  const body = (start, its) =>
-    JSON.stringify({ items: its, start_date: start, hours_per_day: Number(hours) });
+  const body = (start, its) => ({ items: its, start_date: start, hours_per_day: Number(hours) });
 
   async function requestPlan(start, its) {
-    const res = await fetch(`${API}/plan`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: body(start, its),
-    });
-    if (!res.ok) throw new Error(`Server error ${res.status}`);
+    const res = await postJSON("/plan", body(start, its));
     return res.json();
   }
 
@@ -226,17 +302,17 @@ export default function App() {
   }
 
   async function downloadIcs() {
-    const res = await fetch(`${API}/export.ics`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: body(planStart, items),
-    });
-    const url = URL.createObjectURL(await res.blob());
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "study-plan.ics";
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const res = await postJSON("/export.ics", body(planStart, items));
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "study-plan.ics";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      setMessage(`Could not create the calendar file: ${e.message}`);
+    }
   }
 
   const byDay = plan
@@ -288,7 +364,10 @@ export default function App() {
           </svg>
           <span className="font-display text-xl font-bold">Study Route</span>
         </div>
-        <RouteLine step={step} />
+        <div className="flex flex-wrap items-center gap-4">
+          <ServerBadge server={server} />
+          <RouteLine step={step} />
+        </div>
       </header>
 
       <main className="mx-auto max-w-5xl space-y-6 px-6 pb-12">
@@ -343,12 +422,13 @@ export default function App() {
                   <path d="M22 4v7h7" fill="none" stroke="#14213d" strokeWidth="2" strokeLinejoin="round" />
                   <rect x="12" y="17" width="14" height="4" fill="#ffe24d" />
                 </svg>
-                <p className="mt-3 font-semibold">Drop PDFs or slide decks here</p>
+                <p className="mt-3 font-semibold">Drop syllabi here</p>
+                <p className="text-xs text-ink-soft">PDF, PowerPoint, Word or text, up to {MAX_MB} MB each</p>
                 <label className="mt-1 inline-block cursor-pointer underline underline-offset-4 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ink">
                   or choose files
                   <input
                     type="file"
-                    accept=".pdf,.pptx"
+                    accept=".pdf,.pptx,.docx,.txt,.md"
                     multiple
                     className="sr-only"
                     onChange={(e) => {
@@ -363,9 +443,42 @@ export default function App() {
                     className="text-sm text-ink-soft underline underline-offset-4 hover:text-ink"
                     onClick={loadSamples}
                   >
-                    No syllabus handy? Try 2 sample syllabi
+                    No syllabus handy? Try 3 sample syllabi
                   </button>
                 </div>
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="text-sm font-semibold underline underline-offset-4"
+                  aria-expanded={pasting}
+                  onClick={() => setPasting((p) => !p)}
+                >
+                  {pasting ? "Hide pasted text" : "Or paste syllabus text"}
+                </button>
+                {pasting && (
+                  <div className="mt-3 space-y-3">
+                    <label className="block text-sm font-medium">
+                      Course name
+                      <input
+                        className="field mt-1"
+                        placeholder="e.g. BIO 150"
+                        value={pastedName}
+                        onChange={(e) => setPastedName(e.target.value)}
+                      />
+                    </label>
+                    <label className="block text-sm font-medium">
+                      Syllabus text
+                      <textarea
+                        className="mt-1 block h-40 w-full rounded-md border border-rule p-2 text-sm"
+                        placeholder="Paste the assessment or schedule section, e.g. “Midterm exam, 30%, October 14”"
+                        value={pasted}
+                        onChange={(e) => setPasted(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
 
               {files.length > 0 && (
@@ -375,7 +488,10 @@ export default function App() {
                       key={f.name}
                       className="flex items-center justify-between rounded bg-paper px-3 py-1.5 text-sm"
                     >
-                      <span>✓ {f.name}</span>
+                      <span>
+                        ✓ {f.name}{" "}
+                        <span className="text-xs text-ink-soft">({(f.size / 1024 / 1024).toFixed(1)} MB)</span>
+                      </span>
                       <button
                         type="button"
                         className="px-2 text-ink-soft hover:text-ink"
@@ -427,8 +543,18 @@ export default function App() {
                 Files are read to build your plan and are not used for training.
                 Course text goes to an AI service to read it and to a voice
                 service for audio. Extracted deadlines are cached on the server
-                so repeat uploads load faster.
+                so repeat uploads load faster. Your plan is saved in this browser only.
               </p>
+
+              {items.length > 0 && (
+                <p className="text-sm">
+                  You already have {items.length} item(s).{" "}
+                  <button className="underline underline-offset-4" onClick={() => setStep(plan ? "plan" : "review")}>
+                    Go back to them
+                  </button>{" "}
+                  or add more files; new courses join the list.
+                </p>
+              )}
 
               {loading ? (
                 <Working long label="Reading your files" />
@@ -468,6 +594,19 @@ export default function App() {
                 </div>
                 <p className="text-xs text-ink-soft">
                   Course names come from the file names. Rename them here and every row follows.
+                </p>
+              </div>
+            )}
+
+            {notes.length > 0 && (
+              <div className="space-y-1 border-l-4 border-l-sky bg-paper p-3 text-sm">
+                <p className="font-semibold">Read with the built-in reader</p>
+                {notes.map((n, i) => (
+                  <p key={i}>{n}</p>
+                ))}
+                <p className="text-ink-soft">
+                  It finds dates, week numbers and weights written in the text. Check
+                  the highlighted rows and add topics if you want quiz questions.
                 </p>
               </div>
             )}
@@ -574,12 +713,33 @@ export default function App() {
 
             <div className="flex flex-wrap items-center gap-3">
               <button className="btn btn-ghost" onClick={() => setStep("upload")}>
-                Back
+                Add more files
+              </button>
+              <button
+                className="btn btn-ghost"
+                onClick={() =>
+                  setItems((p) => [
+                    ...p,
+                    {
+                      course: courseNames[0] || "My course",
+                      title: "New item",
+                      type: "assignment",
+                      due_date: null,
+                      relative_date: null,
+                      grade_weight: 0,
+                      est_hours: 2,
+                      topics: [],
+                      needs_review: true,
+                    },
+                  ])
+                }
+              >
+                Add a row
               </button>
               {loading ? (
                 <Working label="Building your plan" />
               ) : (
-                <button className="btn btn-primary" onClick={makePlan}>
+                <button className="btn btn-primary" disabled={!items.length} onClick={makePlan}>
                   Build my plan
                 </button>
               )}
@@ -597,7 +757,10 @@ export default function App() {
                     {doneCount} of {totalCount} tasks done
                   </p>
                 </div>
-                <div className="flex gap-3">
+                <div className="flex flex-wrap gap-3">
+                  <button className="btn btn-ghost" onClick={startOver}>
+                    Start over
+                  </button>
                   <button className="btn btn-ghost" onClick={() => setStep("review")}>
                     Edit items
                   </button>
@@ -663,6 +826,15 @@ export default function App() {
                 </button>
               </section>
             )}
+
+            <Insights
+              items={items}
+              tasks={plan.tasks}
+              done={done}
+              taskKey={taskKey}
+              today={today}
+              colorFor={(c) => colorFor(c, courses)}
+            />
 
             <section className="sheet border-l-4 border-l-ink p-5">
               <h2 className="font-display text-xl font-bold">Fell behind?</h2>

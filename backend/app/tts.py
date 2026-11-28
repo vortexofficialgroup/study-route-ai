@@ -5,23 +5,22 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
-load_dotenv()
+from app.storage import writable_dir
 
-CACHE = Path(__file__).resolve().parent.parent / "audio_cache"
-CACHE.mkdir(exist_ok=True)
+load_dotenv()
 
 
 def speak(text: str) -> Path:
     """Return a WAV file for this text. Reuses a cached file if it exists."""
     voice = os.getenv("SMALLEST_VOICE", "magnus")
     name = hashlib.sha256(f"{voice}|{text}".encode()).hexdigest()[:24] + ".wav"
-    path = CACHE / name
+    path = writable_dir("audio_cache") / name
     if path.exists():
         return path
 
     key = os.getenv("SMALLEST_API_KEY", "").strip()
     if not key:
-        raise ValueError("SMALLEST_API_KEY is missing in .env")
+        raise RuntimeError("SMALLEST_API_KEY is not set")
 
     r = httpx.post(
         "https://api.smallest.ai/waves/v1/tts",

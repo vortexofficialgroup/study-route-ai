@@ -238,3 +238,16 @@ Built for Hack Global by **Abdurhman Abebe**.
 ---
 
 <p align="center"><i>The AI reads. The code plans. You study.</i></p>
+
+## Deploying on Vercel
+
+`vercel.json` serves the frontend and sends `/api/*` to the FastAPI backend. The frontend calls `/api` automatically in production builds (set `VITE_API_URL` only if the backend lives somewhere else).
+
+Set these on the backend:
+
+| Variable | Needed for |
+| --- | --- |
+| `LLM_PROVIDER`, `LLM_API_KEY` (optional `LLM_MODEL`, `LLM_FALLBACK_MODELS`) | AI reading of syllabi. Without them, or if the AI fails, a built-in rule-based reader is used, so extraction still works. |
+| `SMALLEST_API_KEY` | Server voice. Without it the coach uses the browser's own voice. |
+
+Check `/api/health` to see whether the AI and voice are configured. Uploads are limited to 4 MB per file (Vercel's request limit); larger syllabi can be pasted as text.

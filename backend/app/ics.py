@@ -14,6 +14,8 @@ def tasks_to_ics(tasks: list[Task]) -> bytes:
         ev.add("summary", f"[{t.course}] {t.title} ({t.hours}h)")
         ev.add("dtstart", t.day)                       # a date, not a time = all-day event
         ev.add("dtend", t.day + timedelta(days=1))
+        if t.topics:
+            ev.add("description", "Study: " + ", ".join(t.topics))
         ev.add("uid", f"{t.day}-{t.course}-{t.title}@studyroute".replace(" ", "_"))
         cal.add_component(ev)
     return cal.to_ical()

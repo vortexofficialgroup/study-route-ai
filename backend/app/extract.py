@@ -13,11 +13,14 @@ from dotenv import load_dotenv
 from pydantic import ValidationError
 from pypdf import PdfReader
 
+from app.rules import extract_rows
 from app.schemas import Item
+from app.storage import writable_dir
 
 load_dotenv()
 
-CACHE_DIR = Path(__file__).resolve().parent.parent / "extract_cache"
+# Shipped cache (read-only on serverless hosts) plus a writable one for new results
+BUNDLED_CACHE = Path(__file__).resolve().parent.parent / "extract_cache"
 
 PROMPT = """You extract deadlines from a university syllabus.
 Return ONLY a JSON array, no other text and no markdown.
@@ -45,16 +48,6 @@ OCR_PROMPT = (
     "tables, dates and percentages. Return plain text only, with no commentary."
 )
 
-# Used when no API key is set, so you can test the whole pipeline for free.
-MOCK_RESPONSE = json.dumps([
-    {"title": "Midterm Exam", "type": "exam", "due_date": None,
-     "relative_date": "Week 7", "grade_weight": 30, "est_hours": 10,
-     "topics": ["Chapter 1", "Chapter 2", "Chapter 3"]},
-    {"title": "Essay 1", "type": "assignment", "due_date": "2026-11-20",
-     "relative_date": None, "grade_weight": 15, "est_hours": 6, "topics": []},
-])
-
-
 def pdf_to_text(data: bytes) -> str:
     reader = PdfReader(BytesIO(data))
     pages = [page.extract_text() or "" for page in reader.pages]
@@ -76,10 +69,41 @@ def pptx_to_text(data: bytes) -> str:
     return "\n".join(parts).strip()
 
 
+def docx_to_text(data: bytes) -> str:
+    """Read a Word file without extra libraries: it is a zip of XML."""
+    import zipfile
+    from xml.etree import ElementTree as ET
+
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(BytesIO(data)) as z:
+        root = ET.fromstring(z.read("word/document.xml"))
+    lines = []
+    for block in root.iter():
+        if block.tag == ns + "p":
+            text = "".join(t.text or "" for t in block.iter(ns + "t")).strip()
+            if text:
+                lines.append(text)
+    return "\n".join(lines).strip()
+
+
+SUPPORTED = (".pdf", ".pptx", ".docx", ".txt", ".md")
+
+
 def file_to_text(filename: str, data: bytes) -> str:
-    if filename.lower().endswith(".pptx"):
+    name = filename.lower()
+    if name.endswith(".pptx"):
         return pptx_to_text(data)
+    if name.endswith(".docx"):
+        return docx_to_text(data)
+    if name.endswith((".txt", ".md")):
+        return data.decode("utf-8", errors="replace").strip()
+    if data[:5] != b"%PDF-":
+        raise ValueError("Not a PDF file")
     return pdf_to_text(data)
+
+
+def ai_configured() -> bool:
+    return bool(os.getenv("LLM_API_KEY", "").strip())
 
 
 def _post(url, **kwargs):
@@ -126,7 +150,7 @@ def ocr_pdf(data: bytes) -> str:
 def call_llm(prompt: str) -> str:
     key = os.getenv("LLM_API_KEY", "").strip()
     if not key:
-        return MOCK_RESPONSE
+        raise RuntimeError("LLM_API_KEY is not set")
     provider = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
     model = os.getenv("LLM_MODEL", "").strip()
 
@@ -208,19 +232,30 @@ def resolve_relative(item: Item, term_start: date) -> Item:
     return item
 
 
-def _load_rows(text: str) -> list[dict]:
-    """Return extracted rows, using the cache when this exact text was read before."""
-    snippet = text[:40000]
+def _cache_key(text: str) -> str:
     # "v4|" versions the cache so old results without topics are not reused
-    cache_key = hashlib.sha256(("v4|" + snippet).encode()).hexdigest()[:24]
-    cache_file = CACHE_DIR / (cache_key + ".json")
-    if cache_file.exists():
-        try:
-            return json.loads(cache_file.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+    return hashlib.sha256(("v4|" + text[:40000]).encode()).hexdigest()[:24] + ".json"
 
-    prompt = PROMPT.replace("<<TEXT>>", snippet)
+
+def _read_cache(name: str):
+    for folder in (writable_dir("extract_cache"), BUNDLED_CACHE):
+        f = folder / name
+        if f.exists():
+            try:
+                return json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return None
+
+
+def _load_rows(text: str) -> list[dict]:
+    """Return extracted rows from the AI, using the cache when this exact text was read before."""
+    name = _cache_key(text)
+    cached = _read_cache(name)
+    if cached is not None:
+        return cached
+
+    prompt = PROMPT.replace("<<TEXT>>", text[:40000])
     rows = None
     for _attempt in range(2):  # try once, retry once
         try:
@@ -231,12 +266,10 @@ def _load_rows(text: str) -> list[dict]:
     if rows is None:
         raise ValueError("The AI response could not be read as valid JSON")
 
-    if os.getenv("LLM_API_KEY", "").strip():  # never cache the fake mock rows
-        try:
-            CACHE_DIR.mkdir(exist_ok=True)
-            cache_file.write_text(json.dumps(rows), encoding="utf-8")
-        except Exception:
-            pass
+    try:
+        (writable_dir("extract_cache") / name).write_text(json.dumps(rows), encoding="utf-8")
+    except Exception:
+        pass
     return rows
 
 
@@ -247,8 +280,7 @@ def _clean_topics(value) -> list[str]:
     return [str(t).strip() for t in value if str(t).strip()][:8]
 
 
-def extract_items(text: str, course: str, term_start: date) -> list[Item]:
-    rows = _load_rows(text)
+def _to_items(rows: list, course: str, term_start: date) -> list[Item]:
     items = []
     for row in rows:
         try:
@@ -261,3 +293,45 @@ def extract_items(text: str, course: str, term_start: date) -> list[Item]:
             item = Item(course=course, title=title, type="assignment", needs_review=True)
         items.append(resolve_relative(item, term_start))
     return items
+
+
+def extract_items(text: str, course: str, term_start: date) -> list[Item]:
+    """AI only. Raises if the AI is not configured or fails."""
+    return _to_items(_load_rows(text), course, term_start)
+
+
+def extract_with_fallback(text: str, course: str, term_start: date) -> tuple[list[Item], str, str]:
+    """Try the AI first, then the rule-based reader.
+
+    Returns (items, engine, note) where engine is "ai" or "rules" and note
+    explains why the rules were used (empty when the AI worked).
+    """
+    note = ""
+    if ai_configured():
+        try:
+            items = extract_items(text, course, term_start)
+            if items:
+                return items, "ai", ""
+            note = "The AI found nothing, so the built-in reader was used."
+        except httpx.HTTPStatusError as e:
+            code = e.response.status_code
+            reason = {
+                400: "the AI service rejected the request (check LLM_MODEL)",
+                401: "the AI key was rejected (check LLM_API_KEY)",
+                403: "the AI key has no access to this model",
+                404: "the AI model was not found (check LLM_MODEL)",
+                429: "the AI service is rate-limited or out of quota",
+            }.get(code, "the AI service is busy" if code >= 500 else "the AI service returned an error")
+            note = f"AI error {code}: {reason}. Used the built-in reader instead."
+        except httpx.HTTPError:
+            note = "Could not reach the AI service. Used the built-in reader instead."
+        except Exception:
+            note = "The AI reply could not be read. Used the built-in reader instead."
+    else:
+        note = "No AI key is set on the server, so the built-in reader was used."
+
+    items = _to_items(extract_rows(text, term_start), course, term_start)
+    for it in items:
+        if it.grade_weight == 0 or it.due_date is None:
+            it.needs_review = True
+    return items, "rules", note

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { postJSON } from "./api";
 
-const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const SR =
   typeof window !== "undefined" &&
   (window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -117,12 +117,7 @@ export default function Coach({ tasks }) {
   if (!days.length) return null;
 
   async function loadQuiz() {
-    const res = await fetch(`${API}/quiz`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tasks: tasks.filter((t) => t.day === day) }),
-    });
-    if (!res.ok) throw new Error(`Server error ${res.status}`);
+    const res = await postJSON("/quiz", { tasks: tasks.filter((t) => t.day === day) });
     const data = await res.json();
     setQuiz(data);
     return data;
@@ -145,15 +140,16 @@ export default function Coach({ tasks }) {
   async function listen() {
     setMsg("");
     try {
-      const res = await fetch(`${API}/audio`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: forSpeech(quiz.briefing) }),
-      });
-      if (!res.ok) throw new Error(`Server error ${res.status}`);
+      const res = await postJSON("/audio", { text: forSpeech(quiz.briefing) });
       setAudioUrl(URL.createObjectURL(await res.blob()));
-    } catch (e) {
-      setMsg("Audio is unavailable right now. The written brief and quiz still work.");
+    } catch {
+      // Server voice not configured: read it with the browser's own voice instead
+      if (window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(forSpeech(quiz.briefing)));
+      } else {
+        setMsg("Audio is unavailable right now. The written brief and quiz still work.");
+      }
     }
   }
 
@@ -177,12 +173,7 @@ export default function Coach({ tasks }) {
     setPhase("speaking");
     setCaption(text);
     try {
-      const res = await fetch(`${API}/audio`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: forSpeech(text) }),
-      });
-      if (!res.ok) throw new Error("audio");
+      const res = await postJSON("/audio", { text: forSpeech(text) });
       const url = URL.createObjectURL(await res.blob());
       await new Promise((resolve) => {
         const a = new Audio(url);
