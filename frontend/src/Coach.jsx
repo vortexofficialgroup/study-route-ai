@@ -111,13 +111,17 @@ export default function Coach({ tasks }) {
   const recRef = useRef(null);
   const audioRef = useRef(null);
   const qRef = useRef(-1);
+  const serverVoiceRef = useRef(true); // turns false after the server voice fails once
 
   useEffect(() => () => stopSession(), []); // stop talking if the plan changes
 
   if (!days.length) return null;
 
   async function loadQuiz() {
-    const res = await postJSON("/quiz", { tasks: tasks.filter((t) => t.day === day) });
+    const res = await postJSON("/quiz", {
+      tasks: tasks.filter((t) => t.day === day),
+      context: tasks.filter((t) => t.day !== day).slice(0, 200),
+    });
     const data = await res.json();
     setQuiz(data);
     return data;
@@ -173,7 +177,11 @@ export default function Coach({ tasks }) {
     setPhase("speaking");
     setCaption(text);
     try {
-      const res = await postJSON("/audio", { text: forSpeech(text) });
+      if (!serverVoiceRef.current) throw new Error("no server voice");
+      const res = await postJSON("/audio", { text: forSpeech(text) }).catch((e) => {
+        serverVoiceRef.current = false;
+        throw e;
+      });
       const url = URL.createObjectURL(await res.blob());
       await new Promise((resolve) => {
         const a = new Audio(url);
@@ -187,8 +195,16 @@ export default function Coach({ tasks }) {
       await new Promise((resolve) => {
         if (stopRef.current || !window.speechSynthesis) return resolve();
         const u = new SpeechSynthesisUtterance(forSpeech(text));
-        u.onend = resolve;
-        u.onerror = resolve;
+        // Some browsers never fire onend (no voices installed): never hang the session
+        const words = text.split(/\s+/).length;
+        const guard = setTimeout(resolve, 4000 + words * 450);
+        const finish = () => {
+          clearTimeout(guard);
+          resolve();
+        };
+        u.onend = finish;
+        u.onerror = finish;
+        window.speechSynthesis.cancel();
         window.speechSynthesis.speak(u);
       });
     }
@@ -386,6 +402,11 @@ export default function Coach({ tasks }) {
           <p className="max-w-[65ch] border-l-4 border-l-sky pl-4 leading-relaxed">
             {quiz.briefing}
           </p>
+          {quiz.source === "plan" && quiz.questions.length > 0 && (
+            <p className="text-xs text-ink-soft">
+              Quiz made from your plan (the AI is not available). Add an AI key on the server for questions about the course topics.
+            </p>
+          )}
           {!running && (
             <button className="btn btn-ghost" onClick={listen}>
               ▶ Listen to the brief

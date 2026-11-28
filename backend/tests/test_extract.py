@@ -84,3 +84,26 @@ def test_bad_file_gives_clear_error():
     )
     assert r.status_code == 200
     assert "could not open" in r.json()["errors"][0]
+
+
+def test_quiz_without_ai_still_has_questions(monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    client = TestClient(app)
+    today = [{"day": "2026-11-30", "course": "CS201", "title": "Midterm Exam", "hours": 1.5, "type": "exam", "topics": ["Trees", "Recursion"]},
+             {"day": "2026-11-30", "course": "MKT101", "title": "Quiz 1", "hours": 0.5, "type": "quiz", "topics": []}]
+    other = [{"day": "2026-12-01", "course": "MKT101", "title": "Case Study", "hours": 1, "topics": ["Branding", "Segmentation"]}]
+    data = client.post("/api/quiz", json={"tasks": today, "context": other}).json()
+    assert data["source"] == "plan" and "2 tasks" in data["briefing"]
+    assert len(data["questions"]) == 3
+    for q in data["questions"]:
+        assert len(set(q["options"])) == 4
+        assert 0 <= q["answer_index"] <= 3
+    assert data["questions"][0]["options"][data["questions"][0]["answer_index"]] == "Trees"
+
+
+def test_quiz_skips_ambiguous_most_time_question(monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    tie = [{"day": "2026-11-30", "course": "A", "title": "Essay", "hours": 1, "topics": []},
+           {"day": "2026-11-30", "course": "B", "title": "Exam", "hours": 1, "topics": []}]
+    qs = TestClient(app).post("/api/quiz", json={"tasks": tie}).json()["questions"]
+    assert all("most study time" not in q["question"] for q in qs)

@@ -148,6 +148,7 @@ def export_ics(req: PlanRequest):
 
 class QuizRequest(BaseModel):
     tasks: list[Task]
+    context: list[Task] = []  # the rest of the plan, used for answer options
 
 
 class SpeakRequest(BaseModel):
@@ -156,7 +157,10 @@ class SpeakRequest(BaseModel):
 
 @api.post("/quiz")
 def quiz(req: QuizRequest):
-    return make_quiz([t.model_dump(mode="json") for t in req.tasks])
+    return make_quiz(
+        [t.model_dump(mode="json") for t in req.tasks],
+        [t.model_dump(mode="json") for t in req.context[:200]],
+    )
 
 
 @api.post("/audio")
